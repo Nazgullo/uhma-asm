@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import pymupdf
@@ -62,40 +63,78 @@ def index():
     return send_from_directory(app.static_folder, "index.html")
 
 
+# MuPDF isn't safe to drive from several threads at once, so every PDF
+# operation (analysis, thumbnails, extraction) takes this lock.
+PDF_LOCK = threading.Lock()
+STATUS: dict[str, dict] = {}  # job -> {"state", "page", "total", "message", ...}
+
+
+@app.get("/api/config")
+def api_config():
+    return jsonify(ocr=sheets.ocr_available())
+
+
+def _run_analysis(job: str, path: str, filename: str, ocr: str) -> None:
+    st = STATUS[job]
+
+    def progress(page, total, message):
+        st.update(page=page, total=total, message=message)
+
+    try:
+        with PDF_LOCK:
+            infos = sheets.analyze(path, ocr=ocr, progress=progress)
+        meta = {"filename": filename, "pages": sheets.page_info_dicts(infos)}
+        with open(os.path.join(JOBS_DIR, job, "meta.json"), "w") as fh:
+            json.dump(meta, fh)
+        st.update(state="done", **meta)
+    except Exception as e:  # not a PDF, encrypted, corrupt...
+        st.update(state="error", error=f"Could not read that PDF: {e}")
+
+
 @app.post("/api/analyze")
 def api_analyze():
     f = request.files.get("pdf")
     if not f or not f.filename:
         return jsonify(error="No file uploaded."), 400
+    ocr = request.form.get("ocr", "auto")
+    if ocr not in ("auto", "always", "off"):
+        ocr = "auto"
     job = secrets.token_urlsafe(9)
     d = os.path.join(JOBS_DIR, job)
     os.makedirs(d)
     path = os.path.join(d, "input.pdf")
     f.save(path)
-    try:
-        infos = sheets.analyze(path)
-    except Exception as e:  # not a PDF, encrypted, corrupt...
-        shutil.rmtree(d, ignore_errors=True)
-        return jsonify(error=f"Could not read that PDF: {e}"), 400
-    meta = {"filename": f.filename, "pages": sheets.page_info_dicts(infos)}
-    with open(os.path.join(d, "meta.json"), "w") as fh:
-        json.dump(meta, fh)
-    return jsonify(job=job, **meta)
+    STATUS[job] = {"state": "running", "page": 0, "total": 0, "message": "Starting…"}
+    threading.Thread(target=_run_analysis, args=(job, path, f.filename, ocr), daemon=True).start()
+    return jsonify(job=job)
+
+
+@app.get("/api/status/<job>")
+def api_status(job):
+    st = STATUS.get(job)
+    if st is None:
+        # Server restarted after the analysis finished: fall back to disk.
+        meta = load_meta(job)
+        return jsonify(state="done", **meta)
+    return jsonify(st)
 
 
 @app.get("/api/thumb/<job>/<int:page>")
 def api_thumb(job, page):
     d = job_dir(job)
-    doc = pymupdf.open(os.path.join(d, "input.pdf"))
-    if not (1 <= page <= doc.page_count):
-        abort(404)
-    pg = doc[page - 1]
-    # Fit the long side to ~600px so title blocks are legible on a phone.
-    zoom = 600 / max(pg.rect.width, pg.rect.height)
-    pix = pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
     out = os.path.join(d, f"thumb_{page}.jpg")
-    pix.save(out, jpg_quality=70)
-    doc.close()
+    if not os.path.exists(out):
+        with PDF_LOCK:
+            doc = pymupdf.open(os.path.join(d, "input.pdf"))
+            if not (1 <= page <= doc.page_count):
+                doc.close()
+                abort(404)
+            pg = doc[page - 1]
+            # Fit the long side to ~600px so title blocks are legible on a phone.
+            zoom = 600 / max(pg.rect.width, pg.rect.height)
+            pix = pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+            pix.save(out, jpg_quality=70)
+            doc.close()
     return send_file(out, mimetype="image/jpeg", max_age=3600)
 
 
@@ -110,7 +149,8 @@ def api_extract(job):
     base = sheets._safe(os.path.splitext(meta["filename"])[0])
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out_dir = os.path.join(app.config["OUT_ROOT"], f"{base}_{stamp}")
-    result = sheets.extract(os.path.join(d, "input.pdf"), pages, out_dir, name=meta["filename"])
+    with PDF_LOCK:
+        result = sheets.extract(os.path.join(d, "input.pdf"), pages, out_dir, name=meta["filename"])
     meta["out_dir"] = out_dir
     save_meta(job, meta)
     result["job"] = job
@@ -135,8 +175,16 @@ def tailscale_ip() -> str | None:
         return None
 
 
-def run_cli(pdf: str, out_root: str) -> None:
-    infos = sheets.analyze(pdf)
+def run_cli(pdf: str, out_root: str, ocr: str = "auto") -> None:
+    if ocr != "off" and not sheets.ocr_available():
+        print("Note: Tesseract not found, so scanned pages can't be read (see README).\n")
+
+    def progress(page, total, message):
+        if message.startswith("OCR"):
+            print(f"  {message}…", end="\r", flush=True)
+
+    infos = sheets.analyze(pdf, ocr=ocr, progress=progress)
+    print(" " * 40, end="\r")
     print(f"{'PAGE':>5}  {'SHEET':<12} {'FOUND VIA':<11} KEEP")
     for i in infos:
         print(f"{i.page:>5}  {i.sheet or '?':<12} {i.source:<11} {'yes' if i.selected else ''}")
@@ -161,11 +209,14 @@ def main():
     ap.add_argument("--out", default=DEFAULT_OUT, help="folder for results (default: ./output)")
     ap.add_argument("--host", default="0.0.0.0", help="address to listen on (default: all interfaces)")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--ocr", choices=["auto", "always", "off"], default="auto",
+                    help="auto: OCR pages whose sheet number can't be read from text (default); "
+                         "always: OCR every page; off: never")
     args = ap.parse_args()
     out_root = os.path.abspath(os.path.expanduser(args.out))
 
     if args.pdf:
-        run_cli(args.pdf, out_root)
+        run_cli(args.pdf, out_root, args.ocr)
         return
 
     os.makedirs(JOBS_DIR, exist_ok=True)
@@ -178,7 +229,8 @@ def main():
     else:
         print(f"  On your iPhone: http://<this computer's Tailscale IP or name>:{args.port}")
     print(f"  On this computer:          http://localhost:{args.port}")
-    print(f"  Results are saved in:      {out_root}\n")
+    print(f"  Results are saved in:      {out_root}")
+    print(f"  OCR for scanned PDFs:      {'on' if sheets.ocr_available() else 'OFF - install Tesseract (see README)'}\n")
     app.run(host=args.host, port=args.port, threaded=True)
 
 

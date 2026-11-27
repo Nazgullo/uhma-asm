@@ -44,6 +44,9 @@
   .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
   .status { font-size: 14px; color: var(--muted); margin-top: 8px; }
   .error { color: #c0392b; }
+  .opt { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; font-size: 15px; }
+  .opt select { font: inherit; font-size: 15px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); max-width: 60%; }
+  .badge { font-size: 11px; font-weight: 700; padding: 1px 5px; border-radius: 4px; border: 1px solid currentColor; color: var(--warn); margin-left: 4px; }
   .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
   .chips button { padding: 8px 12px; min-height: 36px; font-size: 14px; }
   .summary { font-size: 14px; color: var(--muted); margin-bottom: 10px; }
@@ -85,6 +88,15 @@
   <section id="upload" class="card">
     <label class="pick" for="file">Choose PDF<small id="fname">From Files, iCloud Drive, etc.</small></label>
     <input id="file" type="file" accept="application/pdf,.pdf">
+    <div class="opt">
+      <label for="ocr">Scanned pages (OCR)</label>
+      <select id="ocr">
+        <option value="auto" selected>Auto (when needed)</option>
+        <option value="always">Every page</option>
+        <option value="off">Off</option>
+      </select>
+    </div>
+    <div id="ocrWarn" class="status hidden">OCR isn't installed on the computer, so scanned PDFs can't be read automatically. See the README.</div>
     <div class="bar"><div id="prog"></div></div>
     <div id="ustatus" class="status"></div>
   </section>
@@ -119,6 +131,10 @@
 const $ = s => document.querySelector(s);
 let job = null, pages = [], showAll = false;
 
+fetch("api/config").then(r => r.json()).then(c => {
+  if (!c.ocr) { $("#ocr").value = "off"; $("#ocr").disabled = true; $("#ocrWarn").classList.remove("hidden"); }
+}).catch(() => {});
+
 const disc = s => { const m = /^([A-Z]{1,2})/.exec((s || "").toUpperCase()); return m ? (m[1] === "SK" ? "SK" : m[1][0]) : ""; };
 
 $("#file").addEventListener("change", e => {
@@ -131,27 +147,46 @@ $("#file").addEventListener("change", e => {
 function upload(f) {
   const fd = new FormData();
   fd.append("pdf", f);
+  fd.append("ocr", $("#ocr").value);
   const xhr = new XMLHttpRequest();
   xhr.open("POST", "api/analyze");
   xhr.upload.onprogress = e => {
     if (e.lengthComputable) {
       const pct = Math.round(e.loaded / e.total * 100);
       $("#prog").style.width = pct + "%";
-      $("#ustatus").textContent = pct < 100 ? `Uploading… ${pct}%` : "Reading sheet numbers…";
+      $("#ustatus").textContent = pct < 100 ? `Uploading… ${pct}%` : "Upload done, reading sheet numbers…";
     }
   };
   xhr.onload = () => {
     let r; try { r = JSON.parse(xhr.responseText); } catch { r = { error: "Server error " + xhr.status }; }
     if (r.error) { $("#ustatus").innerHTML = `<span class="error">${r.error}</span>`; return; }
-    job = r.job; pages = r.pages;
-    $("#ustatus").textContent = `${r.filename} · ${pages.length} pages`;
-    render();
-    $("#review").classList.remove("hidden");
-    $("#footer").classList.remove("hidden");
+    job = r.job;
+    $("#prog").style.width = "0%";
+    poll();
   };
   xhr.onerror = () => { $("#ustatus").innerHTML = '<span class="error">Upload failed. Is the computer awake and Tailscale connected?</span>'; };
   $("#ustatus").textContent = "Uploading…";
   xhr.send(fd);
+}
+
+async function poll() {
+  let r;
+  try { r = await (await fetch(`api/status/${job}`)).json(); }
+  catch { setTimeout(poll, 2000); return; }  // phone slept / network blip: keep trying
+  if (r.state === "running") {
+    if (r.total) $("#prog").style.width = Math.round(r.page / r.total * 100) + "%";
+    $("#ustatus").textContent = r.message || "Reading sheet numbers…";
+    setTimeout(poll, 800);
+    return;
+  }
+  if (r.state === "error" || r.error) { $("#ustatus").innerHTML = `<span class="error">${r.error}</span>`; return; }
+  pages = r.pages;
+  $("#prog").style.width = "100%";
+  const nOcr = pages.filter(p => p.source === "ocr").length;
+  $("#ustatus").textContent = `${r.filename} · ${pages.length} pages` + (nOcr ? ` · ${nOcr} read by OCR` : "");
+  render();
+  $("#review").classList.remove("hidden");
+  $("#footer").classList.remove("hidden");
 }
 
 function render() {
@@ -174,7 +209,7 @@ function render() {
       <img loading="lazy" src="api/thumb/${job}/${p.page}" alt="Page ${p.page}">
       <div class="meta">
         <input value="${p.sheet}" placeholder="e.g. A-101" aria-label="Sheet number">
-        <div class="info">Page ${p.page} · ${tag}</div>
+        <div class="info">Page ${p.page} · ${tag}${p.source === "ocr" ? '<span class="badge" title="Read from the image by OCR, check the number">OCR</span>' : ""}</div>
       </div>`;
     const [cb, name] = row.querySelectorAll("input");
     cb.addEventListener("change", () => { p.selected = cb.checked; row.classList.toggle("on", cb.checked); summary(); });

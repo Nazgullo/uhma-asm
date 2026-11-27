@@ -18,6 +18,7 @@ read are reported as "unknown" so you can tick them by hand in the web UI.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import zipfile
@@ -86,28 +87,37 @@ def _parse_sheet(text: str):
     return normalize(m.group("prefix"), sep, m.group("num"))
 
 
-def _titleblock_candidates(page: pymupdf.Page):
-    """Yield (score, sheet_id) for every sheet-number-looking text on the page."""
-    rect = page.rect
-    w, h = rect.width or 1, rect.height or 1
-    data = page.get_text("dict")
+def _spans_from_dict(data: dict, dx: float = 0.0, dy: float = 0.0, scale: float = 1.0) -> list[dict]:
+    """Flatten PyMuPDF text 'dict' output to spans in page coordinates.
 
-    # Flatten to spans with position + size.
+    dx/dy/scale map coordinates of an OCR'd crop back onto the real page.
+    """
+    def tr(b):
+        return (dx + b[0] * scale, dy + b[1] * scale, dx + b[2] * scale, dy + b[3] * scale)
+
     spans = []
     for block in data.get("blocks", []):
         for line in block.get("lines", []):
-            line_spans = [s for s in line.get("spans", []) if s.get("text", "").strip()]
-            for s in line_spans:
-                spans.append(s)
+            line_spans = [
+                {"text": s["text"], "bbox": tr(s["bbox"]), "size": s["size"] * scale}
+                for s in line.get("spans", []) if s.get("text", "").strip()
+            ]
+            spans.extend(line_spans)
             # Also try the whole line joined (handles "A" "-101" split spans).
             if len(line_spans) > 1:
-                joined = "".join(s["text"] for s in line_spans)
-                x0 = min(s["bbox"][0] for s in line_spans)
-                y0 = min(s["bbox"][1] for s in line_spans)
-                x1 = max(s["bbox"][2] for s in line_spans)
-                y1 = max(s["bbox"][3] for s in line_spans)
-                size = max(s["size"] for s in line_spans)
-                spans.append({"text": joined, "bbox": (x0, y0, x1, y1), "size": size})
+                spans.append({
+                    "text": "".join(s["text"] for s in line_spans),
+                    "bbox": (min(s["bbox"][0] for s in line_spans), min(s["bbox"][1] for s in line_spans),
+                             max(s["bbox"][2] for s in line_spans), max(s["bbox"][3] for s in line_spans)),
+                    "size": max(s["size"] for s in line_spans),
+                })
+    return spans
+
+
+def _candidates(spans: list[dict], rect: pymupdf.Rect, ocr: bool = False):
+    """Return [(score, sheet_id, (cx, cy))] for every sheet-number-looking text."""
+    w, h = rect.width or 1, rect.height or 1
+    parse = _parse_sheet_ocr if ocr else _parse_sheet
 
     # Join spans that sit side by side on the same baseline but were written
     # separately (e.g. "A" and "-102" as two text objects).
@@ -128,7 +138,7 @@ def _titleblock_candidates(page: pymupdf.Page):
                              b["bbox"][2], max(a["bbox"][3], b["bbox"][3])),
                     "size": max(a["size"], b["size"]),
                 })
-    spans.extend(extra)
+    spans = spans + extra
 
     label_boxes = []
     for s in spans:
@@ -150,25 +160,183 @@ def _titleblock_candidates(page: pymupdf.Page):
             if dx < 0.08 and dy < 0.06:
                 sc *= 1.5
                 break
-        return sc
+        return sc, (cx, cy)
 
+    out = []
     for s in spans:
         text = s["text"]
-        sid = _parse_sheet(text)
+        sid = parse(text)
         if sid:
-            yield score(s["bbox"], s["size"]), sid
+            sc, pos = score(s["bbox"], s["size"])
+            out.append((sc, sid, pos))
             continue
-        # A span may hold several words; try "A 101" style pairs inside it.
+        # A span may hold several words; try each word and "A 101" style pairs.
         words = text.upper().split()
         for wd in words:
-            sid = _parse_sheet(wd)
+            sid = parse(wd)
             if sid:
-                yield score(s["bbox"], s["size"]) * 0.9, sid
+                sc, pos = score(s["bbox"], s["size"])
+                out.append((sc * 0.9, sid, pos))
         for a, b in zip(words, words[1:]):
             if PREFIX_ONLY_RE.match(a) and NUM_ONLY_RE.match(b):
-                sid = _parse_sheet(a.rstrip("-.") + "-" + b)
+                sid = parse(a.rstrip("-.") + "-" + b)
                 if sid:
-                    yield score(s["bbox"], s["size"]) * 0.9, sid
+                    sc, pos = score(s["bbox"], s["size"])
+                    out.append((sc * 0.9, sid, pos))
+    out.sort(key=lambda c: c[0], reverse=True)
+    return out
+
+
+def _in_titleblock_area(pos) -> bool:
+    cx, cy = pos
+    return cx > 0.6 and cy > 0.5
+
+
+# ---------------------------------------------------------------- OCR ----
+
+_OCR_OK: bool | None = None
+OCR_LANG = "eng"
+
+
+def ocr_available() -> bool:
+    """True if Tesseract can be used (checked once)."""
+    global _OCR_OK
+    if _OCR_OK is None:
+        try:
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 20), False)
+            pix.clear_with(255)
+            pix.pdfocr_tobytes(language=OCR_LANG)
+            _OCR_OK = True
+        except Exception:
+            _OCR_OK = False
+    return _OCR_OK
+
+
+# Characters OCR commonly confuses inside a sheet number.
+_NUM_FIX = str.maketrans({"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "|": "1", "!": "1",
+                          "Z": "2", "B": "8", "G": "6"})
+_PREFIX_FIX = str.maketrans({"5": "S", "$": "S", "0": "O", "8": "B", "4": "A"})
+_OCR_TOKEN_RE = re.compile(
+    r"^(?P<prefix>[A-Z5$48]{1,2})(?P<sep>[-.\u2010-\u2015_~ ]?)(?P<num>[0-9OQDILZBG|!]{1,3}(?:[.,\-][0-9OQDILZBG|!]{1,3})?)(?P<suf>[A-Z]?)$"
+)
+
+
+# US National CAD Standard discipline letters. OCR noise ("Y343H", "NM9") is
+# thrown away unless it starts with one of these and has 2+ digits.
+NCS_DISCIPLINES = set("GHVBCLSAIQFPDMEWTRXZO")
+
+
+def _ocr_plausible(sid):
+    if not sid or sid[0] not in NCS_DISCIPLINES:
+        return None
+    if len(re.findall(r"\d", sid)) < 2:
+        return None
+    return sid
+
+
+def _parse_sheet_ocr(text: str):
+    """Like _parse_sheet, but forgiving of typical OCR misreads (A-1O1, 5-201)."""
+    sid = _parse_sheet(text)
+    if sid:
+        return _ocr_plausible(sid)
+    t = text.strip().upper().strip(":,;()[]'\"")
+    t = re.sub(r"\s*([-.\u2010-\u2015_~])\s*", r"\1", t)
+    m = _OCR_TOKEN_RE.match(t)
+    if not m:
+        return None
+    prefix = m.group("prefix").translate(_PREFIX_FIX)
+    num = m.group("num").translate(_NUM_FIX).replace(",", ".")
+    if not re.search(r"\d", m.group("num")):
+        return None  # needs at least one real digit, or it's just a word
+    sep = m.group("sep")
+    sep = "-" if sep in (" ", "_", "~") or (sep and sep not in "-.") else sep
+    return _ocr_plausible(_parse_sheet(prefix + sep + num + m.group("suf")))
+
+
+@contextlib.contextmanager
+def _quiet_stderr():
+    """Tesseract prints chatter ("Line cannot be recognized") straight to fd 2."""
+    try:
+        saved = os.dup(2)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 2)
+    except OSError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+        os.close(devnull)
+
+
+def _ocr_pixmap(pix: pymupdf.Pixmap) -> pymupdf.Page:
+    """OCR a pixmap; returns (doc, page) whose coordinates are pixels * 72/dpi."""
+    with _quiet_stderr():
+        data = pix.pdfocr_tobytes(language=OCR_LANG)
+    doc = pymupdf.open("pdf", data)
+    return doc, doc[0]
+
+
+def _cap_dpi(rect: pymupdf.Rect, dpi: int, max_px: int = 6000) -> int:
+    longest = max(rect.width, rect.height) / 72 * dpi
+    return int(dpi * max_px / longest) if longest > max_px else dpi
+
+
+def _ocr_region(page: pymupdf.Page, clip: pymupdf.Rect, dpi: int) -> list[dict]:
+    """OCR part of a page and return its spans in page coordinates."""
+    dpi = _cap_dpi(clip, dpi)
+    pix = page.get_pixmap(dpi=dpi, clip=clip, alpha=False)
+    pix.set_dpi(dpi, dpi)
+    doc, opage = _ocr_pixmap(pix)
+    scale = clip.width / (opage.rect.width or 1)
+    spans = _spans_from_dict(opage.get_text("dict"), clip.x0, clip.y0, scale)
+    doc.close()
+    return spans
+
+
+def _ocr_rotated(page: pymupdf.Page, angle: int, dpi: int):
+    """OCR the whole page turned by `angle` (for sheets scanned sideways).
+    Candidates are scored in the turned frame, so 'bottom-right' is correct."""
+    dpi = _cap_dpi(page.rect, dpi)
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(dpi / 72, dpi / 72).prerotate(angle), alpha=False)
+    pix.set_dpi(dpi, dpi)
+    doc, opage = _ocr_pixmap(pix)
+    cands = _candidates(_spans_from_dict(opage.get_text("dict")), opage.rect, ocr=True)
+    doc.close()
+    return cands
+
+
+def _ocr_best(page: pymupdf.Page):
+    """Find the sheet number with OCR.
+
+    Tries the title-block corner, the bottom strip, the whole page, then the
+    whole page turned 90/270/180 degrees. The first hit sitting in the
+    title-block area wins; otherwise the best hit anywhere.
+    """
+    r = page.rect
+    big = max(r.width, r.height) / 72  # longest side in inches
+    full_dpi = 100 if big > 20 else 150
+    attempts = [
+        lambda: _candidates(_ocr_region(page, pymupdf.Rect(
+            r.x0 + r.width * 0.70, r.y0 + r.height * 0.55, r.x1, r.y1), 200), r, ocr=True),
+        lambda: _candidates(_ocr_region(page, pymupdf.Rect(
+            r.x0, r.y0 + r.height * 0.82, r.x1, r.y1), 200), r, ocr=True),
+        lambda: _candidates(_ocr_region(page, r, full_dpi), r, ocr=True),
+        lambda: _ocr_rotated(page, 90, full_dpi),
+        lambda: _ocr_rotated(page, 270, full_dpi),
+        lambda: _ocr_rotated(page, 180, full_dpi),
+    ]
+    fallback = None
+    for attempt in attempts:
+        cands = attempt()
+        for c in cands:
+            if _in_titleblock_area(c[2]):
+                return c
+        if cands and fallback is None:
+            fallback = cands[0]
+    return fallback
 
 
 def _bookmark_map(doc: pymupdf.Document) -> dict[int, str]:
@@ -195,24 +363,48 @@ def _bookmark_map(doc: pymupdf.Document) -> dict[int, str]:
     return out
 
 
-def analyze(pdf_path: str, keep=("A", "S")) -> list[PageInfo]:
-    """Return sheet info for every page in the PDF."""
+def analyze(pdf_path: str, keep=("A", "S"), ocr: str = "auto", progress=None) -> list[PageInfo]:
+    """Return sheet info for every page in the PDF.
+
+    ocr: "auto"   - OCR a page only when its text layer has no sheet number in
+                    the title-block area (scans, CAD text exported as lines)
+         "always" - OCR every page
+         "off"    - never OCR
+    progress: optional callback(page_no, total, message)
+    """
     doc = pymupdf.open(pdf_path)
+    total = doc.page_count
     bookmarks = _bookmark_map(doc)
+    use_ocr = ocr != "off" and ocr_available()
     results = []
     for i, page in enumerate(doc):
         pno = i + 1
+        if progress:
+            progress(pno, total, f"Reading page {pno} of {total}")
         sheet, source = "", "none"
         try:
-            cands = list(_titleblock_candidates(page))
+            cands = _candidates(_spans_from_dict(page.get_text("dict")), page.rect)
         except Exception:
             cands = []
-        if cands:
-            cands.sort(key=lambda c: c[0], reverse=True)
-            sheet, source = cands[0][1], "titleblock"
-        elif pno in bookmarks:
+        best = cands[0] if cands else None
+
+        need_ocr = use_ocr and (ocr == "always" or best is None or not _in_titleblock_area(best[2]))
+        if need_ocr:
+            if progress:
+                progress(pno, total, f"OCR page {pno} of {total}")
+            try:
+                ocr_best = _ocr_best(page)
+            except Exception:
+                ocr_best = None
+            # Prefer OCR when the text layer had nothing in the title block.
+            if ocr_best and (best is None or not _in_titleblock_area(best[2])
+                             or _in_titleblock_area(ocr_best[2]) and ocr == "always"):
+                sheet, source = ocr_best[1], "ocr"
+        if not sheet and best:
+            sheet, source = best[1], "titleblock"
+        if not sheet and pno in bookmarks:
             sheet, source = bookmarks[pno], "bookmark"
-        else:
+        if not sheet:
             label = (page.get_label() or "").strip()
             sid = _parse_sheet(label) if label else None
             if sid:

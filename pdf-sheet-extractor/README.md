@@ -15,6 +15,19 @@ cd pdf-sheet-extractor
 
 (Or by hand: `pip install -r requirements.txt` and `python3 app.py`.)
 
+**For scanned PDFs, also install Tesseract OCR** (optional, but needed if
+your drawing sets are scans or have the title block text turned into lines):
+
+| Computer | Command |
+|---|---|
+| Mac | `brew install tesseract` |
+| Ubuntu / Debian / Raspberry Pi | `sudo apt install tesseract-ocr` |
+| Windows | installer from https://github.com/UB-Mannheim/tesseract/wiki (tick "add to PATH") |
+
+The startup message says `OCR for scanned PDFs: on` once it's found. If
+Tesseract is installed somewhere unusual, set `TESSDATA_PREFIX` to its
+`tessdata` folder.
+
 When it starts it prints the address to open, e.g.
 
 ```
@@ -48,6 +61,7 @@ Structural/S-201.pdf
 ```bash
 python3 app.py "Project Drawings.pdf"                 # -> ./output/...
 python3 app.py "Project Drawings.pdf" --out ~/Desktop/sheets
+python3 app.py "Old Scanned Set.pdf" --ocr always
 ```
 
 It prints the sheet number it found for every page, then extracts the A and S ones.
@@ -58,6 +72,9 @@ It prints the sheet number it found for every page, then extracts the A and S on
 --port 8000          change the port
 --host 100.x.y.z     listen only on your Tailscale IP (not your home Wi-Fi/LAN)
 --out  FOLDER        where results are saved (default ./output)
+--ocr  auto|always|off
+                     auto (default): OCR only pages whose sheet number can't be
+                     read from the PDF's text; always: OCR every page; off: never
 ```
 
 ## How sheets are recognised
@@ -69,9 +86,23 @@ bottom-right corner** (with a bonus next to the words "SHEET NO."). Sub-types
 like AD (arch demo) or AS count as A. If a page has no text, the PDF's
 bookmarks and page labels are tried.
 
-**Limits:** scanned drawing sets (pictures, no text layer) can't be read
-automatically. They'll show as "not found" and you tick the pages by hand. If
-your sets put the title block somewhere unusual (e.g. top-left), detection
-may pick the wrong number; correct it in the list before extracting.
+### Scanned sets (OCR)
+
+When a page has no readable sheet number in its title-block area (a scan, or
+a CAD export where text became lines), the page is OCR'd with Tesseract:
+
+1. the bottom-right corner at 200 dpi (fast, and where the number almost always is),
+2. then the bottom strip, then the whole page,
+3. then the whole page turned 90° / 270° / 180° for sheets scanned sideways.
+
+Typical OCR misreads are corrected (`A-1O1` → `A-101`, `5-201` → `S-201`),
+and results that don't start with a real discipline letter or have fewer than
+two digits are thrown away as noise. Pages read this way get an **OCR** badge
+in the list. Glance at those before extracting. Expect roughly 0.5–3 seconds
+per scanned page; the page shows progress while it works.
+
+**Limits:** very poor scans, handwritten sheet numbers, or title blocks in
+unusual places (e.g. top-left) may be read wrong or not at all. Correct or
+tick those in the list before extracting.
 
 Uploaded PDFs are kept in `uploads/`; delete that folder whenever you like.
