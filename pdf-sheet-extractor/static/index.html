@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Sheet Extractor</title>
+<style>
+  :root {
+    --bg: #f5f5f2; --card: #ffffff; --fg: #1d1d1b; --muted: #6b6b66;
+    --line: #dcdcd6; --accent: #1f5fbf; --accent-fg: #fff;
+    --a: #1f5fbf; --s: #b4541a; --warn: #9a6a00;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413; --card: #1f1f1d; --fg: #ececea; --muted: #9a9a94;
+      --line: #34342f; --accent: #5b93e8; --accent-fg: #0b0b0a;
+      --a: #6fa1ec; --s: #e5874d; --warn: #e0b341;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    padding: env(safe-area-inset-top) 16px calc(96px + env(safe-area-inset-bottom));
+  }
+  main { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 20px 0 4px; }
+  p.sub { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+  .pick {
+    display: block; text-align: center; padding: 28px 12px; border: 2px dashed var(--line);
+    border-radius: 12px; cursor: pointer; font-weight: 600;
+  }
+  .pick small { display: block; font-weight: 400; color: var(--muted); margin-top: 4px; }
+  input[type=file] { display: none; }
+  button {
+    font: inherit; font-weight: 600; border: 0; border-radius: 10px; padding: 12px 16px;
+    background: var(--accent); color: var(--accent-fg); cursor: pointer; min-height: 44px;
+  }
+  button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; }
+  .bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin-top: 12px; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  .status { font-size: 14px; color: var(--muted); margin-top: 8px; }
+  .error { color: #c0392b; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .chips button { padding: 8px 12px; min-height: 36px; font-size: 14px; }
+  .summary { font-size: 14px; color: var(--muted); margin-bottom: 10px; }
+  .list { display: grid; gap: 10px; }
+  .row {
+    display: grid; grid-template-columns: 28px 96px 1fr; gap: 10px; align-items: center;
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px;
+  }
+  .row.on { border-color: var(--accent); }
+  .row input[type=checkbox] { width: 22px; height: 22px; }
+  .row img { width: 96px; height: 68px; object-fit: contain; background: #fff; border-radius: 4px; border: 1px solid var(--line); }
+  .meta { min-width: 0; }
+  .meta input {
+    font: inherit; font-weight: 600; width: 100%; max-width: 160px; padding: 4px 6px;
+    border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--fg);
+  }
+  .meta .info { font-size: 13px; color: var(--muted); margin-top: 3px; }
+  .tag { font-weight: 700; }
+  .tag.A { color: var(--a); } .tag.S { color: var(--s); } .tag.unk { color: var(--warn); }
+  .footer {
+    position: fixed; left: 0; right: 0; bottom: 0; background: var(--card); border-top: 1px solid var(--line);
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+  }
+  .footer .in { max-width: 760px; margin: 0 auto; display: flex; gap: 10px; align-items: center; }
+  .footer button { flex: 1; }
+  .files a { display: block; padding: 10px 0; border-bottom: 1px solid var(--line); color: var(--accent); text-decoration: none; word-break: break-all; }
+  .files a.big { font-weight: 700; }
+  .hidden { display: none !important; }
+  dialog { border: 0; border-radius: 12px; padding: 0; max-width: 96vw; background: var(--card); }
+  dialog img { display: block; max-width: 96vw; max-height: 80vh; background: #fff; }
+  dialog button { width: 100%; border-radius: 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Blueprint Sheet Extractor</h1>
+  <p class="sub">Pick a drawing set PDF. Architectural (A) and Structural (S) sheets are found from the title block and saved to their own folder.</p>
+
+  <section id="upload" class="card">
+    <label class="pick" for="file">Choose PDF<small id="fname">From Files, iCloud Drive, etc.</small></label>
+    <input id="file" type="file" accept="application/pdf,.pdf">
+    <div class="bar"><div id="prog"></div></div>
+    <div id="ustatus" class="status"></div>
+  </section>
+
+  <section id="review" class="hidden">
+    <div class="chips">
+      <button class="ghost" data-sel="AS">A + S only</button>
+      <button class="ghost" data-sel="A">A only</button>
+      <button class="ghost" data-sel="S">S only</button>
+      <button class="ghost" data-sel="none">Clear</button>
+      <button class="ghost" id="toggleOthers">Show all pages</button>
+    </div>
+    <div id="summary" class="summary"></div>
+    <div id="list" class="list"></div>
+  </section>
+
+  <section id="done" class="card hidden">
+    <h2 style="margin:0 0 6px;font-size:18px">Done</h2>
+    <div id="dstatus" class="status" style="margin-bottom:8px"></div>
+    <div id="files" class="files"></div>
+    <button class="ghost" style="width:100%;margin-top:14px" onclick="location.reload()">Process another PDF</button>
+  </section>
+</main>
+
+<div id="footer" class="footer hidden"><div class="in">
+  <button id="go">Extract</button>
+</div></div>
+
+<dialog id="zoom"><img id="zoomImg" alt=""><button onclick="this.closest('dialog').close()">Close</button></dialog>
+
+<script>
+const $ = s => document.querySelector(s);
+let job = null, pages = [], showAll = false;
+
+const disc = s => { const m = /^([A-Z]{1,2})/.exec((s || "").toUpperCase()); return m ? (m[1] === "SK" ? "SK" : m[1][0]) : ""; };
+
+$("#file").addEventListener("change", e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  $("#fname").textContent = f.name;
+  upload(f);
+});
+
+function upload(f) {
+  const fd = new FormData();
+  fd.append("pdf", f);
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "api/analyze");
+  xhr.upload.onprogress = e => {
+    if (e.lengthComputable) {
+      const pct = Math.round(e.loaded / e.total * 100);
+      $("#prog").style.width = pct + "%";
+      $("#ustatus").textContent = pct < 100 ? `Uploading… ${pct}%` : "Reading sheet numbers…";
+    }
+  };
+  xhr.onload = () => {
+    let r; try { r = JSON.parse(xhr.responseText); } catch { r = { error: "Server error " + xhr.status }; }
+    if (r.error) { $("#ustatus").innerHTML = `<span class="error">${r.error}</span>`; return; }
+    job = r.job; pages = r.pages;
+    $("#ustatus").textContent = `${r.filename} · ${pages.length} pages`;
+    render();
+    $("#review").classList.remove("hidden");
+    $("#footer").classList.remove("hidden");
+  };
+  xhr.onerror = () => { $("#ustatus").innerHTML = '<span class="error">Upload failed. Is the computer awake and Tailscale connected?</span>'; };
+  $("#ustatus").textContent = "Uploading…";
+  xhr.send(fd);
+}
+
+function render() {
+  const list = $("#list");
+  list.innerHTML = "";
+  let shown = 0;
+  pages.forEach((p, i) => {
+    const d = disc(p.sheet);
+    const relevant = d === "A" || d === "S" || !p.sheet || p.selected;
+    if (!showAll && !relevant) return;
+    shown++;
+    const row = document.createElement("div");
+    row.className = "row" + (p.selected ? " on" : "");
+    const tag = !p.sheet ? '<span class="tag unk">not found – check</span>'
+              : d === "A" ? '<span class="tag A">Architectural</span>'
+              : d === "S" ? '<span class="tag S">Structural</span>'
+              : `<span class="tag">${d} sheet</span>`;
+    row.innerHTML = `
+      <input type="checkbox" ${p.selected ? "checked" : ""} aria-label="Include page ${p.page}">
+      <img loading="lazy" src="api/thumb/${job}/${p.page}" alt="Page ${p.page}">
+      <div class="meta">
+        <input value="${p.sheet}" placeholder="e.g. A-101" aria-label="Sheet number">
+        <div class="info">Page ${p.page} · ${tag}</div>
+      </div>`;
+    const [cb, name] = row.querySelectorAll("input");
+    cb.addEventListener("change", () => { p.selected = cb.checked; row.classList.toggle("on", cb.checked); summary(); });
+    name.addEventListener("change", () => { p.sheet = name.value.trim().toUpperCase(); render(); });
+    row.querySelector("img").addEventListener("click", ev => { $("#zoomImg").src = ev.target.src; $("#zoom").showModal(); });
+    list.appendChild(row);
+  });
+  if (!shown) list.innerHTML = '<div class="card">No A or S sheets were detected. Tap “Show all pages” to pick them by hand.</div>';
+  $("#toggleOthers").textContent = showAll ? "Hide other disciplines" : "Show all pages";
+  summary();
+}
+
+function summary() {
+  const sel = pages.filter(p => p.selected);
+  const a = sel.filter(p => disc(p.sheet) === "A").length;
+  const s = sel.filter(p => disc(p.sheet) === "S").length;
+  const unk = pages.filter(p => !p.sheet).length;
+  $("#summary").textContent = `${a} Architectural · ${s} Structural selected` + (unk ? ` · ${unk} page(s) with no sheet number found` : "");
+  $("#go").textContent = `Extract ${sel.length} sheet${sel.length === 1 ? "" : "s"}`;
+  $("#go").disabled = !sel.length;
+}
+
+document.querySelectorAll("[data-sel]").forEach(b => b.addEventListener("click", () => {
+  const want = b.dataset.sel;
+  pages.forEach(p => { const d = disc(p.sheet); p.selected = want !== "none" && want.includes(d) && d !== ""; });
+  render();
+}));
+$("#toggleOthers").addEventListener("click", () => { showAll = !showAll; render(); });
+
+$("#go").addEventListener("click", async () => {
+  const sel = pages.filter(p => p.selected).map(p => ({ page: p.page, sheet: p.sheet, discipline: disc(p.sheet) || "Other" }));
+  $("#go").disabled = true; $("#go").textContent = "Extracting…";
+  try {
+    const r = await (await fetch(`api/extract/${job}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pages: sel }) })).json();
+    if (r.error) throw new Error(r.error);
+    const dl = f => `api/download/${job}/${f.split("/").map(encodeURIComponent).join("/")}`;
+    $("#dstatus").textContent = Object.entries(r.counts).map(([k, v]) => `${k}: ${v}`).join(" · ") + ` — saved on the computer in ${r.out_dir}`;
+    $("#files").innerHTML =
+      `<a class="big" href="${dl(r.zip)}">⬇ Everything (zip)</a>` +
+      r.files.map(f => `<a class="${f.includes("/") ? "" : "big"}" href="${dl(f)}">${f}</a>`).join("");
+    $("#review").classList.add("hidden"); $("#footer").classList.add("hidden"); $("#upload").classList.add("hidden");
+    $("#done").classList.remove("hidden");
+    window.scrollTo(0, 0);
+  } catch (e) {
+    alert("Extract failed: " + e.message); summary();
+  }
+});
+</script>
+</body>
+</html>

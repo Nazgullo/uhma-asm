@@ -1,0 +1,4 @@
+.venv/
+uploads/
+output/
+__pycache__/

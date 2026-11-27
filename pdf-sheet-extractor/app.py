@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Blueprint A/S sheet extractor.
+
+Web mode (open it from your iPhone over Tailscale):
+    python3 app.py                      # serves on port 8000, all interfaces
+    python3 app.py --host 100.x.y.z     # bind to your Tailscale IP only
+
+Command-line mode (point it at a file on this computer):
+    python3 app.py path/to/blueprints.pdf
+    python3 app.py path/to/blueprints.pdf --out ~/Desktop/sheets
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+import pymupdf
+from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+
+import sheets
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_OUT = os.path.join(HERE, "output")
+JOBS_DIR = os.path.join(HERE, "uploads")
+
+app = Flask(__name__, static_folder=os.path.join(HERE, "static"))
+app.config["OUT_ROOT"] = DEFAULT_OUT
+
+JOB_RE = re.compile(r"^[A-Za-z0-9_-]{8,40}$")
+
+
+def job_dir(job: str) -> str:
+    if not JOB_RE.match(job):
+        abort(404)
+    d = os.path.join(JOBS_DIR, job)
+    if not os.path.isdir(d):
+        abort(404)
+    return d
+
+
+def load_meta(job: str) -> dict:
+    with open(os.path.join(job_dir(job), "meta.json")) as f:
+        return json.load(f)
+
+
+def save_meta(job: str, meta: dict) -> None:
+    with open(os.path.join(job_dir(job), "meta.json"), "w") as f:
+        json.dump(meta, f)
+
+
+@app.get("/")
+def index():
+    return send_from_directory(app.static_folder, "index.html")
+
+
+@app.post("/api/analyze")
+def api_analyze():
+    f = request.files.get("pdf")
+    if not f or not f.filename:
+        return jsonify(error="No file uploaded."), 400
+    job = secrets.token_urlsafe(9)
+    d = os.path.join(JOBS_DIR, job)
+    os.makedirs(d)
+    path = os.path.join(d, "input.pdf")
+    f.save(path)
+    try:
+        infos = sheets.analyze(path)
+    except Exception as e:  # not a PDF, encrypted, corrupt...
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=f"Could not read that PDF: {e}"), 400
+    meta = {"filename": f.filename, "pages": sheets.page_info_dicts(infos)}
+    with open(os.path.join(d, "meta.json"), "w") as fh:
+        json.dump(meta, fh)
+    return jsonify(job=job, **meta)
+
+
+@app.get("/api/thumb/<job>/<int:page>")
+def api_thumb(job, page):
+    d = job_dir(job)
+    doc = pymupdf.open(os.path.join(d, "input.pdf"))
+    if not (1 <= page <= doc.page_count):
+        abort(404)
+    pg = doc[page - 1]
+    # Fit the long side to ~600px so title blocks are legible on a phone.
+    zoom = 600 / max(pg.rect.width, pg.rect.height)
+    pix = pg.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+    out = os.path.join(d, f"thumb_{page}.jpg")
+    pix.save(out, jpg_quality=70)
+    doc.close()
+    return send_file(out, mimetype="image/jpeg", max_age=3600)
+
+
+@app.post("/api/extract/<job>")
+def api_extract(job):
+    d = job_dir(job)
+    meta = load_meta(job)
+    body = request.get_json(force=True, silent=True) or {}
+    pages = body.get("pages") or []
+    if not pages:
+        return jsonify(error="No pages selected."), 400
+    base = sheets._safe(os.path.splitext(meta["filename"])[0])
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out_dir = os.path.join(app.config["OUT_ROOT"], f"{base}_{stamp}")
+    result = sheets.extract(os.path.join(d, "input.pdf"), pages, out_dir, name=meta["filename"])
+    meta["out_dir"] = out_dir
+    save_meta(job, meta)
+    result["job"] = job
+    return jsonify(result)
+
+
+@app.get("/api/download/<job>/<path:name>")
+def api_download(job, name):
+    meta = load_meta(job)
+    out_dir = meta.get("out_dir")
+    if not out_dir:
+        abort(404)
+    return send_from_directory(out_dir, name, as_attachment=True)
+
+
+def tailscale_ip() -> str | None:
+    try:
+        r = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=3)
+        ip = r.stdout.strip().splitlines()
+        return ip[0] if ip else None
+    except Exception:
+        return None
+
+
+def run_cli(pdf: str, out_root: str) -> None:
+    infos = sheets.analyze(pdf)
+    print(f"{'PAGE':>5}  {'SHEET':<12} {'FOUND VIA':<11} KEEP")
+    for i in infos:
+        print(f"{i.page:>5}  {i.sheet or '?':<12} {i.source:<11} {'yes' if i.selected else ''}")
+    chosen = [sheets.asdict(i) for i in infos if i.selected]
+    if not chosen:
+        print("\nNo A or S sheets found. (Scanned PDF? Use the web UI to pick pages by hand.)")
+        return
+    base = sheets._safe(os.path.splitext(os.path.basename(pdf))[0])
+    out_dir = os.path.join(out_root, f"{base}_{time.strftime('%Y%m%d-%H%M%S')}")
+    res = sheets.extract(pdf, chosen, out_dir)
+    print(f"\nSaved to {out_dir}")
+    for k, v in res["counts"].items():
+        print(f"  {k}: {v} sheet(s)")
+    unknown = [i.page for i in infos if not i.sheet]
+    if unknown:
+        print(f"\nCouldn't read a sheet number on page(s): {', '.join(map(str, unknown))}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Extract A (Architectural) and S (Structural) sheets from a blueprint PDF.")
+    ap.add_argument("pdf", nargs="?", help="PDF to process on the command line (omit to start the web server)")
+    ap.add_argument("--out", default=DEFAULT_OUT, help="folder for results (default: ./output)")
+    ap.add_argument("--host", default="0.0.0.0", help="address to listen on (default: all interfaces)")
+    ap.add_argument("--port", type=int, default=8000)
+    args = ap.parse_args()
+    out_root = os.path.abspath(os.path.expanduser(args.out))
+
+    if args.pdf:
+        run_cli(args.pdf, out_root)
+        return
+
+    os.makedirs(JOBS_DIR, exist_ok=True)
+    os.makedirs(out_root, exist_ok=True)
+    app.config["OUT_ROOT"] = out_root
+    ts = tailscale_ip()
+    print("\nBlueprint sheet extractor is running.")
+    if ts:
+        print(f"  On your iPhone (Tailscale): http://{ts}:{args.port}")
+    else:
+        print(f"  On your iPhone: http://<this computer's Tailscale IP or name>:{args.port}")
+    print(f"  On this computer:          http://localhost:{args.port}")
+    print(f"  Results are saved in:      {out_root}\n")
+    app.run(host=args.host, port=args.port, threaded=True)
+
+
+if __name__ == "__main__":
+    main()
